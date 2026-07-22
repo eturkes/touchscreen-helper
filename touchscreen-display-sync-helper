@@ -1,0 +1,147 @@
+#!/usr/bin/python3
+"""Apply one trusted touchscreen state request from the systemd socket."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import re
+import sys
+from pathlib import Path
+
+
+CONNECTOR = "eDP-1"
+TOUCHSCREEN_VENDOR = "056a"
+TOUCHSCREEN_PRODUCT = "53f1"
+TOUCHSCREEN_NAME_SUFFIX = "Finger"
+SYSFS_ROOT = Path("/sys")
+INPUT_DIRECTORY = re.compile(r"input[0-9]+\Z")
+MAX_REQUEST_BYTES = 32
+LOG = logging.getLogger("touchscreen-display-sync-helper")
+
+
+def read_attribute(path: Path) -> str:
+    return path.read_text(encoding="ascii").strip()
+
+
+def connector_enabled() -> bool | None:
+    paths = sorted(
+        (SYSFS_ROOT / "class" / "drm").glob(f"card*-{CONNECTOR}/enabled")
+    )
+    if not paths:
+        return None
+
+    states = {read_attribute(path) for path in paths}
+    unexpected = states - {"enabled", "disabled"}
+    if unexpected:
+        raise RuntimeError(
+            f"unexpected {CONNECTOR} state: {', '.join(sorted(unexpected))}"
+        )
+    return "enabled" in states
+
+
+def matching_touchscreens() -> list[Path]:
+    matches: list[Path] = []
+    input_root = SYSFS_ROOT / "class" / "input"
+    for device in sorted(input_root.glob("input*")):
+        if not INPUT_DIRECTORY.fullmatch(device.name):
+            continue
+
+        try:
+            vendor = read_attribute(device / "id" / "vendor").lower()
+            product = read_attribute(device / "id" / "product").lower()
+            name = read_attribute(device / "name")
+        except (FileNotFoundError, OSError):
+            continue
+
+        inhibit_path = device / "inhibited"
+        if (
+            vendor == TOUCHSCREEN_VENDOR
+            and product == TOUCHSCREEN_PRODUCT
+            and name.endswith(TOUCHSCREEN_NAME_SUFFIX)
+            and inhibit_path.is_file()
+        ):
+            matches.append(inhibit_path)
+
+    return matches
+
+
+def set_inhibited(paths: list[Path], inhibited: bool) -> None:
+    desired = "1" if inhibited else "0"
+    for path in paths:
+        current = read_attribute(path)
+        if current == desired:
+            continue
+
+        path.write_text(f"{desired}\n", encoding="ascii")
+        actual = read_attribute(path)
+        if actual != desired:
+            raise RuntimeError(f"{path} retained {actual!r}, expected {desired!r}")
+        LOG.info(
+            "Touchscreen %s (%s)",
+            "inhibited" if inhibited else "enabled",
+            path.parent.name,
+        )
+
+
+def apply_request(request: str) -> str:
+    paths = matching_touchscreens()
+    if not paths:
+        raise RuntimeError(
+            "matching Wacom 056a:53f1 Finger touchscreen was not found"
+        )
+
+    if request == "enable":
+        inhibited = False
+    elif request == "sync":
+        enabled = connector_enabled()
+        if enabled is None:
+            # Fail open so a missing connector cannot strand touch input off.
+            set_inhibited(paths, False)
+            raise RuntimeError(f"DRM connector {CONNECTOR} was not found")
+        inhibited = not enabled
+    else:
+        raise RuntimeError(f"unsupported request {request!r}")
+
+    set_inhibited(paths, inhibited)
+    return "inhibited" if inhibited else "enabled"
+
+
+def read_socket_request() -> str:
+    request = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
+    if len(request) > MAX_REQUEST_BYTES:
+        raise RuntimeError("request was too long")
+    try:
+        return request.decode("ascii").strip()
+    except UnicodeDecodeError as error:
+        raise RuntimeError("request was not ASCII") from error
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--request",
+        choices=("sync", "enable"),
+        help="apply a request directly instead of reading the activated socket",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
+
+    try:
+        request = args.request if args.request is not None else read_socket_request()
+        state = apply_request(request)
+    except (OSError, RuntimeError) as error:
+        LOG.error("Request failed: %s", error)
+        print(f"error {error}", flush=True)
+        return 1
+
+    print(f"ok {state}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

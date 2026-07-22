@@ -1,0 +1,4 @@
+/touchscreen-display-sync-client
+*.o
+__pycache__/
+*.py[cod]

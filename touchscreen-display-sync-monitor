@@ -1,0 +1,96 @@
+#!/usr/bin/bash
+
+set -o pipefail
+
+readonly CLIENT=/usr/local/libexec/touchscreen-display-sync-client
+readonly GDBUS=/usr/bin/gdbus
+readonly STDBUF=/usr/bin/stdbuf
+readonly MUTTER_NAME=org.gnome.Mutter.DisplayConfig
+readonly MUTTER_PATH=/org/gnome/Mutter/DisplayConfig
+readonly MUTTER_SIGNAL=org.gnome.Mutter.DisplayConfig.MonitorsChanged
+readonly MUTTER_OWNER_PREFIX="The name $MUTTER_NAME is owned by "
+readonly RETRY_SECONDS=2
+
+stop_requested=0
+monitor_pid=
+last_state=
+
+log() {
+    printf 'touchscreen-display-sync: %s\n' "$*" >&2
+}
+
+request_touchscreen() {
+    local request=$1
+    local state
+
+    if ! state=$("$CLIENT" "$request"); then
+        log "Could not apply the '$request' touchscreen request"
+        return 1
+    fi
+
+    if [[ $request == sync && $state != "$last_state" ]]; then
+        log "Touchscreen is $state"
+    fi
+    last_state=$state
+}
+
+restore_touchscreen() {
+    local state
+
+    if state=$("$CLIENT" enable); then
+        log "Touchscreen restored to $state"
+    else
+        log 'Could not restore the touchscreen'
+    fi
+}
+
+handle_stop() {
+    stop_requested=1
+    if [[ -n $monitor_pid ]]; then
+        kill "$monitor_pid" 2>/dev/null || true
+    fi
+}
+
+trap handle_stop INT TERM
+trap restore_touchscreen EXIT
+
+log 'Watching Mutter monitor configuration changes'
+
+while (( ! stop_requested )); do
+    if ! request_touchscreen sync; then
+        sleep "$RETRY_SECONDS"
+        continue
+    fi
+
+    coproc MUTTER_EVENTS {
+        exec "$STDBUF" -oL "$GDBUS" monitor \
+            --session \
+            --dest "$MUTTER_NAME" \
+            --object-path "$MUTTER_PATH"
+    }
+    monitor_pid=$MUTTER_EVENTS_PID
+    monitor_fd=${MUTTER_EVENTS[0]}
+    request_failed=0
+
+    while IFS= read -r event_line <&"$monitor_fd"; do
+        if [[ $event_line == *"$MUTTER_SIGNAL"* ||
+              $event_line == "$MUTTER_OWNER_PREFIX"* ]] &&
+           ! request_touchscreen sync; then
+            request_failed=1
+            break
+        fi
+    done
+
+    if (( request_failed )) && [[ -n $monitor_pid ]]; then
+        kill "$monitor_pid" 2>/dev/null || true
+    fi
+    wait "$monitor_pid" 2>/dev/null
+    monitor_pid=
+
+    if (( ! stop_requested )); then
+        log "Mutter event monitor exited; reconnecting in ${RETRY_SECONDS}s"
+        sleep "$RETRY_SECONDS"
+    fi
+done
+
+exit 0

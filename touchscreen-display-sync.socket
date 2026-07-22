@@ -1,0 +1,14 @@
+[Unit]
+Description=Touchscreen display synchronization control socket
+
+[Socket]
+ListenStream=/run/touchscreen-display-sync.sock
+SocketUser=eturkes
+SocketGroup=eturkes
+SocketMode=0600
+Accept=yes
+RemoveOnStop=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target
