@@ -1,0 +1,151 @@
+#!/usr/bin/bash
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+case ${0##*/} in
+    fake-client)
+        request=${1-}
+        IFS= read -r connector_state <"$TOUCHSCREEN_SYNC_TEST_CONNECTOR_STATE"
+        printf '%s %s\n' "$request" "$connector_state" \
+            >>"$TOUCHSCREEN_SYNC_TEST_CLIENT_LOG"
+        case $request:$connector_state in
+            sync:enabled | enable:*)
+                printf 'enabled\n'
+                ;;
+            sync:disabled)
+                printf 'inhibited\n'
+                ;;
+            *)
+                printf 'fake-client: unexpected request/state: %s/%s\n' \
+                    "$request" "$connector_state" >&2
+                exit 1
+                ;;
+        esac
+        exit 0
+        ;;
+    fake-gdbus)
+        printf 'The name org.gnome.Mutter.DisplayConfig is owned by :1.999\n'
+        exec /usr/bin/sleep infinity
+        ;;
+esac
+
+readonly REPOSITORY=$(cd -- "$(dirname -- "$0")/.." && pwd)
+readonly SOURCE_MONITOR=$REPOSITORY/touchscreen-display-sync-monitor
+test_directory=
+monitor_pid=
+
+cleanup() {
+    if [[ -n $monitor_pid ]] && kill -0 "$monitor_pid" 2>/dev/null; then
+        kill "$monitor_pid" 2>/dev/null || true
+        wait "$monitor_pid" 2>/dev/null || true
+    fi
+    if [[ -n $test_directory ]]; then
+        rm -rf -- "$test_directory"
+    fi
+}
+
+fail() {
+    printf 'not ok - %s\n' "$1" >&2
+    if [[ -n $test_directory ]]; then
+        for log in monitor.stderr client.log; do
+            if [[ -s $test_directory/$log ]]; then
+                printf '%s:\n' "$log" >&2
+                sed -n '1,120p' "$test_directory/$log" >&2
+            fi
+        done
+    fi
+    exit 1
+}
+
+wait_for_client_line() {
+    local expected=$1
+    local attempt
+
+    for ((attempt = 0; attempt < 100; attempt++)); do
+        if command grep -Fqx -- "$expected" "$test_directory/client.log"; then
+            return 0
+        fi
+        if ! kill -0 "$monitor_pid" 2>/dev/null; then
+            fail "monitor exited while waiting for '$expected'"
+        fi
+        sleep 0.02
+    done
+    return 1
+}
+
+wait_for_client_count() {
+    local expected=$1
+    local minimum=$2
+    local attempt
+    local count
+
+    for ((attempt = 0; attempt < 100; attempt++)); do
+        count=$(command grep -Fxc -- "$expected" "$test_directory/client.log" ||
+            true)
+        if (( count >= minimum )); then
+            return 0
+        fi
+        if ! kill -0 "$monitor_pid" 2>/dev/null; then
+            fail "monitor exited while waiting for $minimum '$expected' requests"
+        fi
+        sleep 0.02
+    done
+    return 1
+}
+
+trap cleanup EXIT
+test_directory=$(mktemp -d)
+mkdir -p "$test_directory/drm/card0-eDP-1"
+ln -s "$REPOSITORY/tests/test-monitor" "$test_directory/fake-client"
+ln -s "$REPOSITORY/tests/test-monitor" "$test_directory/fake-gdbus"
+printf 'enabled\n' >"$test_directory/drm/card0-eDP-1/enabled"
+: >"$test_directory/client.log"
+
+sed \
+    -e "s|^readonly CLIENT=.*|readonly CLIENT=$test_directory/fake-client|" \
+    -e "s|^readonly GDBUS=.*|readonly GDBUS=$test_directory/fake-gdbus|" \
+    -e "s|^readonly DRM_ROOT=.*|readonly DRM_ROOT=$test_directory/drm|" \
+    -e "s|^readonly POLL_SECONDS=.*|readonly POLL_SECONDS=0.05|" \
+    "$SOURCE_MONITOR" >"$test_directory/monitor"
+chmod +x "$test_directory/monitor"
+
+TOUCHSCREEN_SYNC_TEST_CONNECTOR_STATE=$test_directory/drm/card0-eDP-1/enabled \
+TOUCHSCREEN_SYNC_TEST_CLIENT_LOG=$test_directory/client.log \
+    "$test_directory/monitor" \
+    >"$test_directory/monitor.stdout" \
+    2>"$test_directory/monitor.stderr" &
+monitor_pid=$!
+
+wait_for_client_line 'sync enabled' ||
+    fail 'initial enabled state was not synchronized'
+wait_for_client_count 'sync enabled' 2 ||
+    fail 'Mutter ownership event was not synchronized'
+printf 'disabled\n' >"$test_directory/drm/card0-eDP-1/enabled"
+wait_for_client_line 'sync disabled' ||
+    fail 'DRM transition without a Mutter signal was not synchronized'
+sleep 0.2
+disabled_syncs=$(command grep -Fxc -- 'sync disabled' \
+    "$test_directory/client.log")
+(( disabled_syncs == 1 )) ||
+    fail "unchanged DRM state caused $disabled_syncs privileged syncs"
+
+enabled_syncs=$(command grep -Fxc -- 'sync enabled' \
+    "$test_directory/client.log")
+printf 'enabled\n' >"$test_directory/drm/card0-eDP-1/enabled"
+wait_for_client_count 'sync enabled' "$((enabled_syncs + 1))" ||
+    fail 'reverse DRM transition was not synchronized'
+sleep 0.2
+current_enabled_syncs=$(command grep -Fxc -- 'sync enabled' \
+    "$test_directory/client.log")
+(( current_enabled_syncs == enabled_syncs + 1 )) ||
+    fail "unchanged DRM state caused $current_enabled_syncs enabled syncs"
+
+kill "$monitor_pid"
+wait "$monitor_pid" || fail 'monitor did not stop cleanly'
+monitor_pid=
+command grep -Fqx -- 'enable enabled' "$test_directory/client.log" ||
+    fail 'touchscreen was not restored on monitor exit'
+
+printf 'ok - DRM transition without a Mutter signal is synchronized\n'

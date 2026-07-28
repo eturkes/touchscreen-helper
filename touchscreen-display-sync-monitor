@@ -5,14 +5,19 @@ set -o pipefail
 readonly CLIENT=/usr/local/libexec/touchscreen-display-sync-client
 readonly GDBUS=/usr/bin/gdbus
 readonly STDBUF=/usr/bin/stdbuf
+readonly DRM_ROOT=/sys/class/drm
+readonly CONNECTOR=eDP-1
 readonly MUTTER_NAME=org.gnome.Mutter.DisplayConfig
 readonly MUTTER_PATH=/org/gnome/Mutter/DisplayConfig
 readonly MUTTER_SIGNAL=org.gnome.Mutter.DisplayConfig.MonitorsChanged
 readonly MUTTER_OWNER_PREFIX="The name $MUTTER_NAME is owned by "
+readonly POLL_SECONDS=1
 readonly RETRY_SECONDS=2
 
 stop_requested=0
 monitor_pid=
+connector_state=
+last_connector_state=
 last_state=
 
 log() {
@@ -32,6 +37,84 @@ request_touchscreen() {
         log "Touchscreen is $state"
     fi
     last_state=$state
+}
+
+read_connector_state() {
+    local found=0
+    local path
+    local state
+
+    connector_state=disabled
+    for path in "$DRM_ROOT"/card*-"$CONNECTOR"/enabled; do
+        [[ -f $path ]] || continue
+        found=1
+        if ! IFS= read -r state <"$path"; then
+            log "Could not read DRM connector state from $path"
+            return 1
+        fi
+        case $state in
+            enabled)
+                connector_state=enabled
+                ;;
+            disabled)
+                ;;
+            *)
+                log "Unexpected $CONNECTOR state '$state' in $path"
+                return 1
+                ;;
+        esac
+    done
+
+    if (( ! found )); then
+        connector_state=missing
+    fi
+}
+
+reconcile_touchscreen() {
+    local force=$1
+    local observed_state
+    local verified_state
+    local expected_state
+
+    if ! read_connector_state; then
+        last_connector_state=
+        return 1
+    fi
+    observed_state=$connector_state
+    if (( ! force )) && [[ $observed_state == "$last_connector_state" ]]; then
+        return 0
+    fi
+
+    if ! request_touchscreen sync; then
+        last_connector_state=
+        return 1
+    fi
+
+    if ! read_connector_state; then
+        last_connector_state=
+        return 1
+    fi
+    verified_state=$connector_state
+    if [[ $verified_state != "$observed_state" ]]; then
+        last_connector_state=
+        return 0
+    fi
+
+    case $verified_state in
+        enabled | missing)
+            expected_state=enabled
+            ;;
+        disabled)
+            expected_state=inhibited
+            ;;
+    esac
+    if [[ $last_state != "$expected_state" ]]; then
+        log "Connector is $verified_state but touchscreen is $last_state; retrying"
+        last_connector_state=
+        return 0
+    fi
+
+    last_connector_state=$verified_state
 }
 
 restore_touchscreen() {
@@ -57,7 +140,7 @@ trap restore_touchscreen EXIT
 log 'Watching Mutter monitor configuration changes'
 
 while (( ! stop_requested )); do
-    if ! request_touchscreen sync; then
+    if ! reconcile_touchscreen 1; then
         sleep "$RETRY_SECONDS"
         continue
     fi
@@ -72,11 +155,25 @@ while (( ! stop_requested )); do
     monitor_fd=${MUTTER_EVENTS[0]}
     request_failed=0
 
-    while IFS= read -r event_line <&"$monitor_fd"; do
-        if [[ $event_line == *"$MUTTER_SIGNAL"* ||
-              $event_line == "$MUTTER_OWNER_PREFIX"* ]] &&
-           ! request_touchscreen sync; then
-            request_failed=1
+    while (( ! stop_requested )); do
+        event_line=
+        IFS= read -r -t "$POLL_SECONDS" event_line <&"$monitor_fd"
+        read_status=$?
+        if (( read_status == 0 )); then
+            if [[ $event_line == *"$MUTTER_SIGNAL"* ||
+                  $event_line == "$MUTTER_OWNER_PREFIX"* ]] &&
+               ! reconcile_touchscreen 1; then
+                request_failed=1
+                break
+            fi
+        elif (( stop_requested )); then
+            break
+        elif (( read_status > 128 )); then
+            if ! reconcile_touchscreen 0; then
+                request_failed=1
+                break
+            fi
+        else
             break
         fi
     done
