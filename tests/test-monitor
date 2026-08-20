@@ -31,7 +31,8 @@ case ${0##*/} in
         ;;
 esac
 
-readonly REPOSITORY=$(cd -- "$(dirname -- "$0")/.." && pwd)
+REPOSITORY=$(cd -- "$(dirname -- "$0")/.." && pwd)
+readonly REPOSITORY
 readonly SOURCE_MONITOR=$REPOSITORY/touchscreen-display-sync-monitor
 test_directory=
 monitor_pid=
