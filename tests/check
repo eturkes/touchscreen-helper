@@ -1,0 +1,41 @@
+#!/usr/bin/bash
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+REPOSITORY=$(cd -- "$(dirname -- "$0")/.." && pwd)
+readonly REPOSITORY
+cd -- "$REPOSITORY"
+
+check_directory=$(mktemp -d "$REPOSITORY/.check.XXXXXXXX")
+readonly check_directory
+trap 'rm -rf -- "$check_directory"' EXIT
+
+run() {
+    local name=$1
+    local status
+    shift
+
+    if "$@"; then
+        status=0
+    else
+        status=$?
+    fi
+    printf '%s: rc=%s\n' "$name" "$status"
+    return "$status"
+}
+
+run bash-syntax bash -n \
+    touchscreen-display-sync-monitor tests/test-monitor tests/check
+run shellcheck shellcheck --severity=warning \
+    touchscreen-display-sync-monitor tests/test-monitor tests/check
+run helper-syntax python3 -c '
+import ast
+from pathlib import Path
+path = Path("touchscreen-display-sync-helper")
+ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+'
+run client-build cc -std=c11 -Wall -Wextra -Werror -Wpedantic \
+    touchscreen-display-sync-client.c -o "$check_directory/client"
+run monitor-integration tests/test-monitor
